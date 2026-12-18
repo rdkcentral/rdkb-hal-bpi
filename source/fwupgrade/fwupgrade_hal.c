@@ -79,6 +79,46 @@ char extractedVersion[256] = {0};
 char passiveVersion[256] = {0};
 int protocol = 0;
 static int gDwdInProgressFlag = 0; /* flag to set dload inprogress */
+
+// BPI-specific firmware download lifecycle status, keep phase IDs in sync with platform manager
+enum bpi_fw_phase {
+    BPI_FW_IDLE = 0,
+    BPI_FW_DOWNLOADING = 1,
+    BPI_FW_DOWNLOADED = 2,
+    BPI_FW_DECOMPRESSING = 3,
+    BPI_FW_VALIDATING = 4,
+    BPI_FW_FLASHING = 5,
+    BPI_FW_FLASHED = 6,
+    BPI_FW_REBOOTING = 7,
+    BPI_FW_DOWNLOAD_FAILED = 8,
+    BPI_FW_DECOMPRESS_FAILED = 9,
+    BPI_FW_VALIDATION_FAILED = 10,
+    BPI_FW_FLASH_FAILED = 11,
+    BPI_FW_REBOOT_FAILED = 12,
+    BPI_FW_ACTIVATION_FAILED = 13
+};
+
+#define BPI_WIC_BLOCK_SIZE 512
+#define BPI_WIC_ROOT_OFFSET 50176L
+#define BPI_WIC_ROOT_BLOCKS 2097152L
+
+static int bpi_fw_phase = BPI_FW_IDLE;
+
+static void bpi_set_phase(int phase)
+{
+    __atomic_store_n(&bpi_fw_phase, phase, __ATOMIC_RELEASE);
+    fprintf(stderr, "FW_STATUS: phase=%d\n", phase);
+}
+
+INT fwupgrade_hal_get_upgrade_phase(void)
+{
+    return __atomic_load_n(&bpi_fw_phase, __ATOMIC_ACQUIRE);
+}
+
+int copy_blocks(const char *, const char *, long, long, int);
+int write_image_to_device(const char *, const char *, int);
+int cleanup_mount(const char *);
+
 typedef enum {
     PROTOCOL_UNKNOWN = 0,
     PROTOCOL_HTTP,
@@ -97,7 +137,11 @@ char g_firmwareProtocol[64];
 int run_command(const char *cmd, char *output, unsigned int size) {
         char buf[256];
         FILE *fp = popen(cmd, "r");
-        int status, n=0;
+        int status;
+        size_t n = 0;
+
+        if (output && size > 0)
+                output[0] = '\0';
 
         if (!fp) {
                 perror("popen");
@@ -107,9 +151,13 @@ int run_command(const char *cmd, char *output, unsigned int size) {
 
         while (fgets(buf, sizeof(buf), fp)) {
                 fprintf(stderr, "[CMD OUTPUT] %s", buf);
-                if (output && size > 0) {
-                       strncpy(output + n, buf, strlen(buf));
-                       n += strlen(buf);
+                if (output && size > 0 && n < size - 1) {
+                       size_t len = strlen(buf);
+                       if (len > size - 1 - n)
+                               len = size - 1 - n;
+                       memcpy(output + n, buf, len);
+                       n += len;
+                       output[n] = '\0';
                 }
         }
 
@@ -119,7 +167,7 @@ int run_command(const char *cmd, char *output, unsigned int size) {
                 return -1;
         }
 
-        return WEXITSTATUS(status);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : RETURN_ERR;
 }
 
 //static INT fwupgrade_hal_util_get_syscmd_output( char *pCmd, char *pOutput, int iOutputSize );
@@ -165,7 +213,7 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
 	// TBD should have been dynamically allocated
 	//
         char cmd[1400] = {0};
-        char res[16] = {0};
+        char extra;
         FILE* fp = NULL;
         INT ret = 0;
         char output[512] = {0};
@@ -214,7 +262,7 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
 	if (g_protocol == PROTOCOL_HTTP || g_protocol == PROTOCOL_HTTPS) {
     		fprintf(stderr, "%s: Using CURL: curl -fgLo /mnt/bootpart/%s %s\n", __func__, fileName, httpUrl);
     		snprintf(cmd, sizeof(cmd),
-                "rm -f dload_status && "
+                "rm -f /mnt/bootpart/dload_status && "
                 "(curl -fgLo /mnt/bootpart/%s %s); "
                 "echo $? > /mnt/bootpart/dload_status",
                 fileName, httpUrl);
@@ -225,7 +273,7 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
                 "cd /mnt/bootpart && "
                 "rm -f dload_status && "
                 "(/usr/bin/tftp -g -r %s %s); "
-                "echo $? > dload_status",
+                "echo $? > /mnt/bootpart/dload_status",
                 fileName, g_server_ip);
 	}
 	else
@@ -233,13 +281,25 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
 		fprintf(stderr, "%s: Unknown protocol in URL: %s\n", __func__, httpUrl);
     		return RETURN_ERR;
 	}
-        run_command(cmd, NULL, 0);
+        if (run_command(cmd, NULL, 0) != 0)
+                return RETURN_ERR;
 
-	fprintf(stderr," the value of flag in /tmp is ",g_xconf_flag);
+        /* Check transfer status before optional MD5 can overwrite it. */
+        fp = fopen("/mnt/bootpart/dload_status", "r");
+        if (fp == NULL) {
+                perror("dload_status");
+                return RETURN_ERR;
+        }
+        int parsed = fscanf(fp, "%d %c", &ret, &extra);
+        int read_error = ferror(fp);
+        int close_error = fclose(fp);
+        if (parsed != 1 || read_error || close_error || ret != 0) {
+                fprintf(stderr, "Download from remote server failed!\n");
+                return RETURN_ERR;
+        }
+
 	g_xconf_flag = get_xconf_flag();
 	if (g_xconf_flag == 1) {
-
-	fprintf(stderr," the value of flag in /tmp is ",g_xconf_flag);
         char md5_file[256] = "/tmp/local_md5.txt";
         snprintf(cmd, sizeof(cmd),
                 "cd /mnt/bootpart &&"
@@ -248,7 +308,8 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
         memset(output, 0, sizeof(output));
         ret= run_command(cmd, output, sizeof(output));
         if (ret !=0){
-	        fprintf(stderr,"md5sum failed for downloaded image");
+	        fprintf(stderr,"md5sum failed for downloaded image\n");
+                return RETURN_ERR;
         }
 
         snprintf(cmd, sizeof(cmd),
@@ -260,21 +321,9 @@ static INT download_image_from_server(char *httpUrl, char* fileName)
                 fprintf(stderr, "MD5 mismatch! See %s vs /tmp/%s\n", md5_file, g_firmwareVersion);
                 return -1; 
         }
-	}
         fprintf(stderr, "MD5 verified successfully.\n");
-        fprintf(stderr, "Download successful. File: %s and %d\n", g_downloaded_file_name, g_xconf_flag);
-	fp = fopen("/mnt/bootpart/dload_status", "r");
-        if (NULL == fp) {
-                printf("dload_status : file open error!");
-                return RETURN_ERR;
-        }
-        fgets(res, sizeof(res) - 1, fp);
-        fclose(fp);
-        ret = atoi(res);
-        if (0 != ret) {
-                printf("Download from remote server failed!\n");
-                return RETURN_ERR;
-        }
+	}
+        fprintf(stderr, "Download successful. File: %s\n", g_downloaded_file_name);
 	return 0;
 }
 
@@ -477,14 +526,26 @@ INT fwupgrade_hal_download ()
     char dlFilename[256] = {0};
     unsigned char ipAddrInt[4] = {0};
     char cmd[512] = {0};
+    int phase = fwupgrade_hal_get_upgrade_phase();
+
+    /* Do not overwrite an active or already activated upgrade. */
+    do {
+        if (phase != BPI_FW_IDLE && phase != BPI_FW_DOWNLOAD_FAILED)
+            return RETURN_ERR;
+    } while (!__atomic_compare_exchange_n(&bpi_fw_phase, &phase,
+                 BPI_FW_DOWNLOADING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    fprintf(stderr, "FW_STATUS: phase=%d\n", BPI_FW_DOWNLOADING);
+
     g_protocol = PROTOCOL_UNKNOWN;
     if( fwupgrade_hal_get_download_url(dlHttpUrl, dlFilename) != RETURN_OK)
     {
+        bpi_set_phase(BPI_FW_DOWNLOAD_FAILED);
         return RETURN_ERR;
     }
     if( strstr(dlHttpUrl, "http://") == NULL && strstr(dlHttpUrl, "https://") == NULL && strstr(dlHttpUrl, "www.") == NULL  && strstr(dlHttpUrl, "tftp://") == NULL)
 
     {
+        bpi_set_phase(BPI_FW_DOWNLOAD_FAILED);
         return 400;
     }
 
@@ -527,6 +588,7 @@ INT fwupgrade_hal_download ()
             if ((host = gethostbyname(hostname)) == NULL)
             {
                 fprintf(stderr,"Failed on gethostbyname() call. hostname: %s\n", hostname);
+                bpi_set_phase(BPI_FW_DOWNLOAD_FAILED);
                 return 400;
             }
         }
@@ -563,8 +625,10 @@ INT fwupgrade_hal_download ()
     if(RETURN_OK != download_image_from_server(dlHttpUrl, dlFilename))
     {
         fprintf(stderr,"failed download the image to CPE_1\n");
+        bpi_set_phase(BPI_FW_DOWNLOAD_FAILED);
         return RETURN_ERR;
     }
+    bpi_set_phase(BPI_FW_DOWNLOADED);
     return RETURN_OK;
 }
 
@@ -593,6 +657,14 @@ INT fwupgrade_hal_get_download_status()
 	FILE* DL_StatusFile = NULL;
 	char str[16] = {0};
 	int dl_stat = 0;
+        int phase = fwupgrade_hal_get_upgrade_phase();
+
+        /* A previous status file may be stale, or an early error may have
+         * occurred before the staging partition was mounted. */
+        if (phase == BPI_FW_DOWNLOADING)
+                return 100;
+        if (phase == BPI_FW_DOWNLOAD_FAILED)
+                return 500;
 	DL_StatusFile = fopen("/mnt/bootpart/dload_status", "r");
 	if(NULL != DL_StatusFile)
 	{
@@ -606,6 +678,10 @@ INT fwupgrade_hal_get_download_status()
 		}
 		return 200;
 	}
+        /* Preserve transfer completion after staging cleanup, including
+         * the existing DownloadAndFactoryReset caller. */
+        if (phase >= BPI_FW_DOWNLOADED && phase <= BPI_FW_ACTIVATION_FAILED)
+                return 200;
 	if ( gDwdInProgressFlag == 1 )
 	{
 		return 100;
@@ -635,7 +711,7 @@ INT fwupgrade_hal_reboot_ready(ULONG *pValue)
     return RETURN_OK;
 }
 
-/* Persist the confirmation marker before changing the boot selection.
+/* Persist the confirmation marker before the firmware activation reboot.
  * /nvram must be shared by both firmware slots.
  */
 static INT persist_firmware_upgrade_reason(void)
@@ -685,6 +761,60 @@ static INT persist_firmware_upgrade_reason(void)
     return failed ? RETURN_ERR : RETURN_OK;
 }
 
+static INT bpi_validate_wic(const char *path)
+{
+    struct stat st;
+    unsigned char magic[2];
+    const off_t min_size = (off_t)(BPI_WIC_ROOT_OFFSET + BPI_WIC_ROOT_BLOCKS) *
+                           BPI_WIC_BLOCK_SIZE;
+    const off_t magic_offset = (off_t)BPI_WIC_ROOT_OFFSET * BPI_WIC_BLOCK_SIZE +
+                               1024 + 56;
+    FILE *fp;
+    int valid;
+
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < min_size)
+        return RETURN_ERR;
+    fp = fopen(path, "rb");
+    if (!fp)
+        return RETURN_ERR;
+    valid = fseeko(fp, magic_offset, SEEK_SET) == 0 &&
+            fread(magic, 1, sizeof(magic), fp) == sizeof(magic) &&
+            magic[0] == 0x53 && magic[1] == 0xef;
+    if (fclose(fp) != 0)
+        valid = 0;
+    return valid ? RETURN_OK : RETURN_ERR;
+}
+
+static INT bpi_unmount_partition(const char *mount_point)
+{
+    const char *cmd;
+    char output[512];
+    int attempt, ret;
+
+    if (mount_point && strcmp(mount_point, MOUNT_POINT) == 0)
+        cmd = "umount " MOUNT_POINT " 2>&1";
+    else if (mount_point && strcmp(mount_point, MOUNT_POINT_1) == 0)
+        cmd = "umount " MOUNT_POINT_1 " 2>&1";
+    else
+        return RETURN_ERR;
+
+    sync();
+    for (attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        memset(output, 0, sizeof(output));
+        ret = run_command(cmd, output, sizeof(output));
+        if (ret == 0) {
+            fprintf(stderr, "FW_STATUS: Successfully unmounted %s on attempt %d/%d\n",
+                    mount_point, attempt + 1, MAX_RETRIES);
+            return RETURN_OK;
+        }
+        fprintf(stderr, "FW_STATUS: Failed to unmount %s: ret=%d, attempt=%d/%d, output=%s\n",
+                mount_point, ret, attempt + 1, MAX_RETRIES, output);
+        if (attempt + 1 < MAX_RETRIES)
+            sleep(RETRY_DELAY);
+    }
+    return RETURN_ERR;
+}
+
 /* fwupgrade_hal_reboot_now */
 /*
 Description:  Http Download Reboot Now
@@ -700,7 +830,7 @@ INT fwupgrade_hal_download_reboot_now()
 	char wic_path[256];
         char target_boot[PATH_LEN], target_root[PATH_LEN];
         int update_fstab = 0;
-        int bs_512 = 512;
+        int bs_512 = BPI_WIC_BLOCK_SIZE;
         char decompress_cmd[300];
         char cmd[256];
         char output[512];
@@ -710,10 +840,25 @@ INT fwupgrade_hal_download_reboot_now()
         const char *OLD_STR = "/dev/mmcblk0p3";
         FILE *fp_in, *fp_out;
         char line[MAX_LINE], *pos;
+        int expected = BPI_FW_DOWNLOADED;
+        size_t path_len;
+
+        if (!__atomic_compare_exchange_n(&bpi_fw_phase, &expected,
+                BPI_FW_DECOMPRESSING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return RETURN_ERR;
+        fprintf(stderr, "FW_STATUS: phase=%d\n", BPI_FW_DECOMPRESSING);
+
         snprintf(wic_path, sizeof(wic_path), "/mnt/bootpart/%s", g_downloaded_file_name);
+        path_len = strlen(wic_path);
+        if (path_len < 4 || strcmp(wic_path + path_len - 4, ".bz2") != 0) {
+                fprintf(stderr, "FW_STATUS: Unsupported firmware image extension\n");
+                bpi_set_phase(BPI_FW_DECOMPRESS_FAILED);
+                return RETURN_ERR;
+        }
         // Step 1: Check if file exists
         if (access(wic_path, F_OK) != 0) {
                fprintf(stderr,"File %s does not exist.\n", wic_path);
+                bpi_set_phase(BPI_FW_DECOMPRESS_FAILED);
                 return RETURN_ERR;
         }
         fprintf(stderr,"File %s exists.\n", wic_path);
@@ -724,18 +869,27 @@ INT fwupgrade_hal_download_reboot_now()
         if (ret != 0) {
                 fprintf(stderr,"Decompression failed for: %s\n", wic_path);
 		cleanup_mount(MOUNT_POINT_1);
+                bpi_set_phase(BPI_FW_DECOMPRESS_FAILED);
                 return RETURN_ERR;
         }
 	// Step 3: Get decompressed path
         char decompressed_path[256];
         strncpy(decompressed_path, wic_path, sizeof(decompressed_path));
-        decompressed_path[strlen(decompressed_path) - 4] = '\0';  // Strip ".bz2"
+        decompressed_path[path_len - 4] = '\0';  // Strip ".bz2"
 
         // Proceed with flashing decompressed_path
         fprintf(stderr,"Decompressed image at: %s\n", decompressed_path);
+        bpi_set_phase(BPI_FW_VALIDATING);
+        if (bpi_validate_wic(decompressed_path) != RETURN_OK) {
+                fprintf(stderr, "FW_STATUS: Invalid or truncated WIC/rootfs image\n");
+                cleanup_mount(MOUNT_POINT_1);
+                bpi_set_phase(BPI_FW_VALIDATION_FAILED);
+                return RETURN_ERR;
+        }
 	if (detect_root_partition() != RETURN_OK) {
         fprintf(stderr, "Could not detect root partition!\n");
 	cleanup_mount(MOUNT_POINT_1);
+        bpi_set_phase(BPI_FW_VALIDATION_FAILED);
         return RETURN_ERR;
         }
 
@@ -754,13 +908,18 @@ INT fwupgrade_hal_download_reboot_now()
 
         } else {
                 fprintf(stderr, "Unsupported root partition_1: %s\n", g_root_partition);
-                return RETURN_ERR;
                 cleanup_mount(MOUNT_POINT_1);
+                bpi_set_phase(BPI_FW_VALIDATION_FAILED);
+                return RETURN_ERR;
         }
 
-	copy_blocks(decompressed_path, target_boot, 17408, 32768, bs_512);
-	copy_blocks(decompressed_path, target_root, 50176, 2097152, bs_512);
-	//copy_blocks(decompressed_path, target_root, 50176, 786432, bs_512);
+        bpi_set_phase(BPI_FW_FLASHING);
+        if (copy_blocks(decompressed_path, target_boot, 17408, 32768, bs_512) != RETURN_OK ||
+            copy_blocks(decompressed_path, target_root, BPI_WIC_ROOT_OFFSET,
+                        BPI_WIC_ROOT_BLOCKS, bs_512) != RETURN_OK) {
+                bpi_set_phase(BPI_FW_FLASH_FAILED);
+                return RETURN_ERR;
+        }
 	sync();
 	fprintf(stderr, "boot and root are ready\n");
         if (update_fstab) {
@@ -768,6 +927,7 @@ INT fwupgrade_hal_download_reboot_now()
     			if (mkdir(MOUNT_POINT, 0755) != 0) {
         			perror("mkdir failed");
 				cleanup_mount(MOUNT_POINT_1);
+                                bpi_set_phase(BPI_FW_FLASH_FAILED);
         			return EXIT_FAILURE;
     			}
 		}
@@ -788,7 +948,11 @@ INT fwupgrade_hal_download_reboot_now()
                                         	fstab_path);
                                 	break;
 				} else {
-					fprintf(stderr,"target fstab not found. Retrying...\n");
+                                        fprintf(stderr, "FW_STATUS: Target fstab not found\n");
+                                        bpi_unmount_partition(MOUNT_POINT);
+                                        cleanup_mount(MOUNT_POINT_1);
+                                        bpi_set_phase(BPI_FW_FLASH_FAILED);
+                                        return RETURN_ERR;
 				}
                         } else {
 				fprintf(stderr, "Mount failed with exit code %d (attempt %d/%d)\n",
@@ -801,12 +965,15 @@ INT fwupgrade_hal_download_reboot_now()
 		if (attempt == MAX_RETRIES) {
 			fprintf(stderr, "Mount failed after %d attempts\n", MAX_RETRIES);
 			cleanup_mount(MOUNT_POINT_1);
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
 			return RETURN_ERR;
 		}
 
         	fp_in = fopen(fstab_path, "r");
         	if (!fp_in) {
                 	perror("Failed to open fstab for reading");
+                        bpi_unmount_partition(MOUNT_POINT);
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
                 	return -1;
         	}
 
@@ -814,60 +981,99 @@ INT fwupgrade_hal_download_reboot_now()
         	if (!fp_out) {
                 	perror("Failed to open temp file for writing");
                 	fclose(fp_in);
+                        bpi_unmount_partition(MOUNT_POINT);
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
                 	return -1;
         	}
 
+                ret = RETURN_OK;
         	while (fgets(line, sizeof(line), fp_in)) {
                 	if ((pos = strstr(line, OLD_STR))) {
                         	*(pos + 13) = '7';
                 	}
-                	fputs(line, fp_out);
+                        if (fputs(line, fp_out) == EOF) {
+                                ret = RETURN_ERR;
+                                break;
+                        }
         	}
 
-        	fclose(fp_in);
-        	fclose(fp_out);
+                if (ferror(fp_in))
+                        ret = RETURN_ERR;
+                if (fclose(fp_in) != 0)
+                        ret = RETURN_ERR;
+                if (fflush(fp_out) != 0 || fsync(fileno(fp_out)) != 0)
+                        ret = RETURN_ERR;
+                if (fclose(fp_out) != 0)
+                        ret = RETURN_ERR;
+                if (ret != RETURN_OK) {
+                        fprintf(stderr, "FW_STATUS: Target fstab I/O failed\n");
+                        unlink("/opt/root_new/etc/fstab.tmp");
+                        bpi_unmount_partition(MOUNT_POINT);
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
+                        return RETURN_ERR;
+                }
 
         	if (rename("/opt/root_new/etc/fstab.tmp", fstab_path) != 0) {
                 	perror("Failed to overwrite fstab");
+                        unlink("/opt/root_new/etc/fstab.tmp");
+                        bpi_unmount_partition(MOUNT_POINT);
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
                 	return -1;
         	}
 
         	fprintf(stderr,"fstab updated successfully.\n");
-                umount("/opt/root_new");
-                rmdir("/opt/root_new");
+                if (bpi_unmount_partition(MOUNT_POINT) != RETURN_OK) {
+                        fprintf(stderr, "FW_STATUS: Target rootfs unmount failed; aborting firmware installation\n");
+                        bpi_set_phase(BPI_FW_FLASH_FAILED);
+                        return RETURN_ERR;
+                }
+                rmdir(MOUNT_POINT);
         	} else {
                 	fprintf(stderr, "No fstab update required for mmcblk0p4 boot.\n");
         	}
 
-        copy_blocks("/dev/mmcblk0p1", "/mnt/bootpart/bl2.img", 0, 8158, bs_512);
-        copy_blocks("/dev/mmcblk0p5", "/mnt/bootpart/bl2_b.img", 0, 8158, bs_512);
-        copy_blocks("/dev/mmcblk0p2", "/mnt/bootpart/fip.img", 0, 4096, bs_512);
-        copy_blocks("/dev/mmcblk0p6", "/mnt/bootpart/fip_b.img", 0, 4096, bs_512);
+        if (copy_blocks("/dev/mmcblk0p1", "/mnt/bootpart/bl2.img", 0, 8158, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p5", "/mnt/bootpart/bl2_b.img", 0, 8158, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p2", "/mnt/bootpart/fip.img", 0, 4096, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p6", "/mnt/bootpart/fip_b.img", 0, 4096, bs_512) != RETURN_OK) {
+                bpi_set_phase(BPI_FW_FLASH_FAILED);
+                return RETURN_ERR;
+        }
 	sync();
         fprintf(stderr, "bl2 and fip 2 are ready\n");
         fprintf(stderr, "target boot and root are written\n");
 
 
-        write_image_to_device("/mnt/bootpart/bl2_b.img", "/dev/mmcblk0p1", bs_512);
-        write_image_to_device("/mnt/bootpart/bl2.img", "/dev/mmcblk0p5", bs_512);
-        write_image_to_device("/mnt/bootpart/fip_b.img", "/dev/mmcblk0p2", bs_512);
-        write_image_to_device("/mnt/bootpart/fip.img", "/dev/mmcblk0p6", bs_512);
+        if (write_image_to_device("/mnt/bootpart/bl2_b.img", "/dev/mmcblk0p1", bs_512) != RETURN_OK ||
+            write_image_to_device("/mnt/bootpart/bl2.img", "/dev/mmcblk0p5", bs_512) != RETURN_OK ||
+            write_image_to_device("/mnt/bootpart/fip_b.img", "/dev/mmcblk0p2", bs_512) != RETURN_OK ||
+            write_image_to_device("/mnt/bootpart/fip.img", "/dev/mmcblk0p6", bs_512) != RETURN_OK) {
+                bpi_set_phase(BPI_FW_FLASH_FAILED);
+                return RETURN_ERR;
+        }
 	sync();
+        bpi_set_phase(BPI_FW_FLASHED);
 	fprintf(stderr,"value of the xconf flag is %d\n", g_xconf_flag);
 	cleanup_mount(MOUNT_POINT_1);
-	umount(MOUNT_POINT_1);
+        if (bpi_unmount_partition(MOUNT_POINT_1) != RETURN_OK)
+                fprintf(stderr, "FW_STATUS: Warning: Unable to unmount staging partition %s\n",
+                        MOUNT_POINT_1);
 
         if (persist_firmware_upgrade_reason() != RETURN_OK) {
-            fprintf(stderr, "Firmware confirmation marker failed; aborting boot partition switch\n");
-                    cleanup_mount(MOUNT_POINT_1);
+            fprintf(stderr, "Firmware confirmation marker failed after partition switch; reboot not requested\n");
+            bpi_set_phase(BPI_FW_ACTIVATION_FAILED);
             return RETURN_ERR;
         }
         fprintf(stderr, "FW_CONFIRM: /nvram/firmware_state set to firmware_upgrade\n");
 
 	sync();
+        bpi_set_phase(BPI_FW_REBOOTING);
 	sleep(3);
 	fprintf(stderr,"All done. Rebooting...\n");
-        run_command("/sbin/reboot", NULL, 0);
+        if (run_command("/sbin/reboot", NULL, 0) != 0) {
+                bpi_set_phase(BPI_FW_REBOOT_FAILED);
+                return RETURN_ERR;
+        }
 
     	return RETURN_OK;
 }
@@ -1286,81 +1492,82 @@ INT fwupgrade_hal_download_install(const char *url)
 }
 
 
-void copy_blocks(const char *src, const char *dst, long skip_blocks, long count_blocks, int block_size) {
-    FILE *fin = fopen(src, "rb");
-    FILE *fout = fopen(dst, "wb");
+int copy_blocks(const char *src, const char *dst, long skip_blocks, long count_blocks, int block_size) {
+    FILE *fin = NULL, *fout = NULL;
     char buffer[MAX_BLOCK_SIZE];
-    if (!fin || !fout) {
-        perror("File open failed");
-        exit(EXIT_FAILURE);
-    }
+    int ret = RETURN_ERR;
+    if (block_size <= 0 || block_size > MAX_BLOCK_SIZE ||
+        skip_blocks < 0 || count_blocks <= 0)
+        return RETURN_ERR;
 
-    if (fseek(fin, skip_blocks * block_size, SEEK_SET) != 0) {
-        perror("fseek failed");
-        fclose(fin);
-        fclose(fout);
-        exit(EXIT_FAILURE);
-    }
+    fin = fopen(src, "rb");
+    if (!fin || fseeko(fin, (off_t)skip_blocks * block_size, SEEK_SET) != 0)
+        goto done;
+    fout = fopen(dst, "wb");
+    if (!fout)
+        goto done;
 
     for (long i = 0; i < count_blocks; ++i) {
         size_t read_bytes = fread(buffer, 1, block_size, fin);
-        if (read_bytes != block_size && !feof(fin)) {
-            perror("fread failed");
-            break;
+        if (read_bytes != (size_t)block_size) {
+            fprintf(stderr, "FW_STATUS: Short read from %s\n", src);
+            goto done;
         }
         if (fwrite(buffer, 1, read_bytes, fout) != read_bytes) {
             perror("fwrite failed");
-            break;
+            goto done;
         }
     }
 
-    fclose(fin);
-    fclose(fout);
+    if (fflush(fout) != 0 || fsync(fileno(fout)) != 0)
+        goto done;
+    ret = RETURN_OK;
+
+done:
+    if (fin && fclose(fin) != 0)
+        ret = RETURN_ERR;
+    if (fout && fclose(fout) != 0)
+        ret = RETURN_ERR;
+    if (ret != RETURN_OK)
+        fprintf(stderr, "FW_STATUS: Copy failed: %s -> %s\n", src, dst);
+    return ret;
 }
 
-void write_image_to_device(const char *src_img, const char *dst_dev, int block_size) {
-    FILE *fin = fopen(src_img, "rb");
-    FILE *fout = fopen(dst_dev, "wb");
-    char buffer[MAX_BLOCK_SIZE];
-    if (!fin || !fout) {
-        perror("File open failed");
-        exit(EXIT_FAILURE);
+int write_image_to_device(const char *src_img, const char *dst_dev, int block_size) {
+    struct stat st;
+    if (block_size <= 0 || stat(src_img, &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size % block_size != 0) {
+        fprintf(stderr, "FW_STATUS: Invalid partition backup image: %s\n", src_img);
+        return RETURN_ERR;
     }
-
-    size_t read_bytes;
-    while ((read_bytes = fread(buffer, 1, block_size, fin)) > 0) {
-        if (fwrite(buffer, 1, read_bytes, fout) != read_bytes) {
-            perror("fwrite failed");
-            break;
-        }
-    }
-
-    fclose(fin);
-    fclose(fout);
+    return copy_blocks(src_img, dst_dev, 0, st.st_size / block_size, block_size);
 }
+
 
 INT fwupgrade_hal_recover_image(){
 
 	int bs_512 = 512;
 	fprintf(stderr, "recovering base image has started");
 
-        copy_blocks("/dev/mmcblk0p1", "/tmp/bl2.img", 0, 8158, bs_512);
-        copy_blocks("/dev/mmcblk0p5", "/tmp/bl2_b.img", 0, 8158, bs_512);
-        copy_blocks("/dev/mmcblk0p2", "/tmp/fip.img", 0, 4096, bs_512);
-        copy_blocks("/dev/mmcblk0p6", "/tmp/fip_b.img", 0, 4096, bs_512);
+        if (copy_blocks("/dev/mmcblk0p1", "/tmp/bl2.img", 0, 8158, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p5", "/tmp/bl2_b.img", 0, 8158, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p2", "/tmp/fip.img", 0, 4096, bs_512) != RETURN_OK ||
+            copy_blocks("/dev/mmcblk0p6", "/tmp/fip_b.img", 0, 4096, bs_512) != RETURN_OK) {
+                return RETURN_ERR;
+        }
 	sync();
 
         fprintf(stderr, "bl2 and fip 2 are ready to swapping\n");
 
-        write_image_to_device("/tmp/bl2_b.img", "/dev/mmcblk0p1", bs_512);
-        write_image_to_device("/tmp/bl2.img", "/dev/mmcblk0p5", bs_512);
-        write_image_to_device("/tmp/fip_b.img", "/dev/mmcblk0p2", bs_512);
-        write_image_to_device("/tmp/fip.img", "/dev/mmcblk0p6", bs_512);
+        if (write_image_to_device("/tmp/bl2_b.img", "/dev/mmcblk0p1", bs_512) != RETURN_OK ||
+            write_image_to_device("/tmp/bl2.img", "/dev/mmcblk0p5", bs_512) != RETURN_OK ||
+            write_image_to_device("/tmp/fip_b.img", "/dev/mmcblk0p2", bs_512) != RETURN_OK ||
+            write_image_to_device("/tmp/fip.img", "/dev/mmcblk0p6", bs_512) != RETURN_OK) {
+                return RETURN_ERR;
+        }
         sync();
         fprintf(stderr,"All done. Rebooting...\n");
-        run_command("/sbin/reboot", NULL, 0);
-
-        return RETURN_OK;
+        return run_command("/sbin/reboot", NULL, 0) == 0 ? RETURN_OK : RETURN_ERR;
 
 
 }
